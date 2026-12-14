@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "description": "Dialogue Collaboration（工作群）：把同一工作区的会话当作一个群，提供群成员、私信、会议发言与面板",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Sonder-frmc/dialogue-collaboration.git"
+  },
   "type": "module",
   "main": "lib/index.js",
   "exports": {
