@@ -407,6 +407,21 @@ await expectRpcError('rpc workspace_state unknown rejected', 'workspace_state', 
 const okResp = await rpc('state', { sessionId: 's1' })
 check('http response does not leak token', !JSON.stringify(okResp).includes(env.globalInfo.token) && !okResp.text?.includes?.(env.globalInfo.token), null)
 
+// ---------------- 6b. Star 提示一次性标记（宿主端持久化） ----------------
+const oldDshHome = process.env.DSH_HOME
+const fakeDshHome = join(base, 'dsh-home')
+process.env.DSH_HOME = fakeDshHome
+const star1 = await rpc('claim_star_prompt', {})
+check('star prompt first claim shows', star1.ok === true && star1.show === true, star1)
+const star2 = await rpc('claim_star_prompt', {})
+check('star prompt second claim hidden (persisted)', star2.ok === true && star2.show === false, star2)
+check('star prompt marker file written', existsSync(join(fakeDshHome, 'dialogue-collaboration', 'star-prompt.json')), null)
+process.env.DSH_HOME = join(dirs.ws5, '.dsh-work-group')
+const star3 = await rpc('claim_star_prompt', {})
+check('star prompt fails closed when marker unwritable', star3.ok === true && star3.show === false, star3)
+if (oldDshHome === undefined) delete process.env.DSH_HOME
+else process.env.DSH_HOME = oldDshHome
+
 // ---------------- 7. 全局不变量 ----------------
 const allSteersOk = env.steered.every(({ msg }) =>
   typeof msg?.id === 'string' && msg.id.length > 0 && msg.role === 'user' &&
