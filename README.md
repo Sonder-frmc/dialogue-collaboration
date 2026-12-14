@@ -4,6 +4,8 @@
 
 当前版本：0.1.0（Client + Host 单行 bundle，入口 id `dialogue-collaboration`，无第三方依赖）。
 
+**喜欢这个插件的话，请在 GitHub 上点个 Star：** [★ Star on GitHub](https://github.com/Sonder-frmc/dialogue-collaboration)
+
 ## 截图
 
 在工作区右键菜单里开启 / 关闭工作群：
