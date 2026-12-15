@@ -58,9 +58,16 @@ const rows = [
 const env = {
   tools: new Map(), steered: [], route: null, globalInfo: null,
   busy: new Set(), failResolve: new Set(), steerThrow: new Set(),
+  sessionHandlers: [],
 }
 const ctx = {
   effect(fn) { return fn() },
+  on(event, fn) {
+    if (event === 'session/event') env.sessionHandlers.push(fn)
+    return () => {
+      env.sessionHandlers = env.sessionHandlers.filter((item) => item !== fn)
+    }
+  },
   get(key) {
     if (key === 'workspaceRegistry') return { list: () => rows, archivedSessionIds: Object.keys(sessions).filter((id) => sessions[id].archived) }
     if (key === 'sessionController') {
@@ -134,6 +141,9 @@ async function callTool(name, args, sessionId) {
   const tool = env.tools.get(name)
   if (!tool) throw new Error('missing tool ' + name)
   return tool.execute(args, { agent: { id: sessionId } })
+}
+function emitSession(sessionId, event) {
+  for (const handler of env.sessionHandlers) handler({ header: { id: sessionId } }, event)
 }
 function validate(schema, value, path = 'value') {
   const errors = []
@@ -266,6 +276,11 @@ await expectThrow('toggle off blocks tools', () => callTool('group_members', {},
 await rpc('toggle', { workspaceId: 'ws2', enabled: true })
 
 // ---------------- 4. 会议全态（ws1） ----------------
+emitSession('s1', {
+  type: 'assistant/message', time: Date.now(),
+  data: { message: { content: [{ type: 'text', text: '会前不记录' }] } },
+})
+check('meeting sync ignores events before meeting starts', !readLines('ws1/.dsh-work-group/transcript.jsonl').some((e) => e.text === '会前不记录'), null)
 const start1 = await rpc('start_meeting', { sessionId: 's1', participants: ['s1', 's2', 's3', 's9', 's2'], agenda: '  复盘  ' })
 check('start meeting filters/dedupes participants', start1.ok === true && JSON.stringify(start1.meeting.participants) === JSON.stringify(['s1', 's2']) && start1.meeting.agenda === '复盘' && start1.meeting.active === true && start1.meeting.id.startsWith('m-'), start1)
 check('start meeting notifies all participants including caller once', env.steered.filter((s) => s.id === 's2' && s.msg.content[0].text.includes('用户召集开会')).length === 1 && env.steered.filter((s) => s.id === 's1' && s.msg.content[0].text.includes('用户召集开会')).length === 1, env.steered.slice(-4))
@@ -290,12 +305,57 @@ await expectRpcError('user_say empty rejected', 'user_say', { sessionId: 's1', t
 await expectRpcError('user_say too long rejected', 'user_say', { sessionId: 's1', text: 'x'.repeat(4001) }, '太长了')
 const rmMeet = await rpc('remove_member', { sessionId: 's1', memberId: 's2' })
 check('remove member also removes from meeting', rmMeet.ok === true && (await rpc('state', { sessionId: 's1' })).meeting.participants.join(',') === 's1,s5', rmMeet)
+const baseTime = Date.now() + 100
+emitSession('s1', {
+  type: 'user/message', time: baseTime,
+  data: { role: 'user', content: [{ type: 'text', text: '我在对话里直接说' }], source: { kind: 'user' } },
+})
+emitSession('s1', {
+  type: 'user/message', time: baseTime + 1,
+  data: { role: 'user', content: [{ type: 'text', text: '【工作群】用户说：\n大家好' }], source: { kind: 'user' } },
+})
+emitSession('s5', {
+  type: 'user/message', time: baseTime + 2,
+  data: { role: 'user', content: [{ type: 'text', text: '群消息不应重复' }], source: { kind: 'agent-message', form: 'relay', senderSessionId: 's1' } },
+})
+emitSession('s5', {
+  type: 'assistant/message', time: baseTime + 3,
+  data: { message: { content: [{ type: 'text', text: '助手自动回复' }] } },
+})
+emitSession('s6', {
+  type: 'assistant/message', time: baseTime + 4,
+  data: { message: { content: [{ type: 'text', text: '非参会不应记录' }] } },
+})
+emitSession('s1', {
+  type: 'assistant/message', time: baseTime + 5,
+  data: { message: { content: [{ type: 'text', text: '我来说' }] } },
+})
+emitSession('s1', {
+  type: 'assistant/message', time: baseTime + 6,
+  data: { message: { content: [{ type: 'tool_use', id: 't1', name: 'group_say', input: {} }] } },
+})
+const liveSync = await rpc('state', { sessionId: 's1' })
+check('meeting auto-syncs participants user and assistant messages',
+  liveSync.transcript.some((e) => e.kind === 'user' && e.text === '我在对话里直接说') &&
+  liveSync.transcript.some((e) => e.kind === 'say' && e.from === '甲组' && e.text === '助手自动回复'),
+  liveSync.transcript)
+check('meeting auto-sync skips work-group notices, non-participants, and duplicates',
+  !liveSync.transcript.some((e) => e.text.startsWith('【工作群')) &&
+  !liveSync.transcript.some((e) => e.text === '群消息不应重复') &&
+  !liveSync.transcript.some((e) => e.text === '非参会不应记录') &&
+  liveSync.transcript.filter((e) => e.kind === 'say' && e.from === '甲' && e.text === '我来说').length === 1,
+  liveSync.transcript)
 const end1 = await rpc('end_meeting', { sessionId: 's1', summary: '纪要E' })
 check('end meeting ok + inactive', end1.ok === true && end1.meeting.active === false && end1.failures.length === 0, end1)
 check('end meeting notifies caller and remaining participants', env.steered.filter((s) => s.id === 's1' && s.msg.content[0].text.includes('会议结束')).length === 1 && env.steered.filter((s) => s.id === 's5' && s.msg.content[0].text.includes('会议结束')).length === 1, env.steered.slice(-6))
 const archiveAfterEnd = await rpc('archived_meetings', {})
 const rec1 = archiveAfterEnd.meetings.find((m) => m.id === start1.meeting.id)
-  check('end meeting archived with messages/participants', rec1 && rec1.summary === '纪要E' && rec1.agenda === '复盘' && rec1.messages.length === 3 && rec1.participants.map((p) => p.id).join(',') === 's1,s5', rec1)
+  check('end meeting archived with messages/participants', rec1 && rec1.summary === '纪要E' && rec1.agenda === '复盘' && rec1.messages.length === 5 && rec1.messages.some((m) => m.text === '我在对话里直接说') && rec1.messages.some((m) => m.text === '助手自动回复') && rec1.participants.map((p) => p.id).join(',') === 's1,s5', rec1)
+emitSession('s1', {
+  type: 'assistant/message', time: Date.now() + 10,
+  data: { message: { content: [{ type: 'text', text: '散会后不记录' }] } },
+})
+check('meeting sync ignores events after meeting ended', !readLines('ws1/.dsh-work-group/transcript.jsonl').some((e) => e.text === '散会后不记录'), null)
 check('end meeting transcript cleaned (dm retained, meeting gone)', readLines('ws1/.dsh-work-group/transcript.jsonl').every((e) => e.meetingId !== start1.meeting.id) && readLines('ws1/.dsh-work-group/transcript.jsonl').some((e) => e.kind === 'dm'), readLines('ws1/.dsh-work-group/transcript.jsonl'))
 const endAgain = await rpc('end_meeting', { sessionId: 's1' })
 check('end meeting idempotent', endAgain.ok === true && endAgain.meeting.active === false, endAgain)
